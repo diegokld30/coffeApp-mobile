@@ -3,14 +3,22 @@ package co.agrovision.core.data.repository
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
+import android.os.Bundle
+import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
 import co.agrovision.core.common.AgroConstants
 import co.agrovision.core.common.AgroDispatcher
 import co.agrovision.core.common.AgroResult
 import co.agrovision.core.common.Dispatcher
+import co.agrovision.core.database.dao.CaptureDao
+import co.agrovision.core.database.dao.ReviewDao
+import co.agrovision.core.database.dao.SyncCursorDao
+import co.agrovision.core.database.entity.SyncCursorEntity
 import co.agrovision.core.datastore.AccountStore
 import co.agrovision.core.datastore.DeviceIdentityStore
 import co.agrovision.core.datastore.SessionTokenStore
@@ -18,6 +26,7 @@ import co.agrovision.core.model.DomainError
 import co.agrovision.core.model.capture.GeoPoint
 import co.agrovision.core.model.identity.Account
 import co.agrovision.core.model.identity.CoffeeVariety
+import co.agrovision.core.model.identity.DataPolicy
 import co.agrovision.core.model.identity.PlantingAge
 import co.agrovision.core.model.identity.ProducerProfile
 import co.agrovision.core.model.identity.UserTier
@@ -26,7 +35,9 @@ import co.agrovision.core.model.port.AccountRepository
 import co.agrovision.core.model.port.AppVersionProvider
 import co.agrovision.core.model.port.Clock
 import co.agrovision.core.model.port.ProfileRegistration
+import co.agrovision.core.model.port.FixResult
 import co.agrovision.core.model.port.LocationProvider
+import co.agrovision.core.model.port.SettingsRepository
 import co.agrovision.core.model.port.SyncGateway
 import co.agrovision.core.model.port.TelemetryRecorder
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -37,9 +48,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.resume
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Cuenta del productor.
@@ -60,6 +77,10 @@ class AccountRepositoryImpl @Inject constructor(
     private val tokens: SessionTokenStore,
     private val gateway: AccountGateway,
     private val clock: Clock,
+    private val settings: SettingsRepository,
+    private val captureDao: CaptureDao,
+    private val reviewDao: ReviewDao,
+    private val cursors: SyncCursorDao,
 ) : AccountRepository {
 
     override fun observe(): Flow<Account> = store.observe()
@@ -82,10 +103,24 @@ class AccountRepositoryImpl @Inject constructor(
             is AgroResult.Failure -> return result
             is AgroResult.Success -> result.value
         }
+        val previous = store.current()
+        val switchingAccount = previous.phone?.let { !samePhone(it, normalizedPhone) } ?: false
+        if (switchingAccount) {
+            // Otra persona entra en este teléfono. Lo de la cuenta anterior no puede salir
+            // con el JWT nuevo: primero se corta la sesión vieja y se retira su cola, y solo
+            // después se guarda el token nuevo.
+            tokens.clear()
+            captureDao.skipUnsent()
+            reviewDao.abandonUnsent(OTHER_ACCOUNT_MESSAGE)
+            cursors.delete(SyncCursorEntity.RESOURCE_RESOLUTIONS)
+            // Los consentimientos y la política son de quien los dio, no del teléfono.
+            settings.update { it.copy(trainingConsent = false, locationShareConsentAtEpochMillis = null) }
+        }
         tokens.save(token)
 
         val now = clock.nowEpochMillis()
-        store.update { account ->
+        store.update { stored ->
+            val account = if (switchingAccount) Account.anonymous(stored.deviceId) else stored
             account.copy(
                 tier = maxOf(account.tier, UserTier.T1_REGISTRADO),
                 phone = normalizedPhone,
@@ -139,18 +174,90 @@ class AccountRepositoryImpl @Inject constructor(
      * siguientes instantáneas del dataset: si falla, se devuelve el error.
      */
     override suspend fun setTrainingConsent(granted: Boolean): AgroResult<Unit, DomainError> {
-        store.update { it.copy(trainingConsent = granted) }
-        if (tokens.accessToken() == null) {
+        // Otorgarlo de nuevo anula una revocación pendiente: lo último que eligió
+        // el productor es lo que vale.
+        store.update { it.copy(trainingConsent = granted, trainingRevocationPending = false) }
+        val result = if (tokens.accessToken() == null) {
             // Anónimo: el consentimiento solo existe en el teléfono. Registrado
             // con la sesión vencida: el servidor aún no lo sabe, y la interfaz
             // tiene que pedir que entre de nuevo en vez de darlo por hecho.
-            return if (store.current().tier == UserTier.T0_ANONIMO) {
-                AgroResult.unit
+            if (store.current().tier == UserTier.T0_ANONIMO) {
+                return AgroResult.unit
             } else {
                 AgroResult.failure(DomainError.NotSignedIn)
             }
+        } else {
+            expireSessionOn(gateway.setTrainingConsent(granted))
         }
-        return expireSessionOn(gateway.setTrainingConsent(granted))
+        // Una revocación que no llegó al servidor se persiste para reintentarla.
+        if (!granted && result is AgroResult.Failure) {
+            store.update { it.copy(trainingRevocationPending = true) }
+        }
+        return result
+    }
+
+    override suspend fun acceptDataPolicy(): AgroResult<Unit, DomainError> {
+        if (tokens.accessToken() == null) return AgroResult.failure(DomainError.NotSignedIn)
+        val version = DataPolicy.CURRENT_VERSION
+        return when (val result = expireSessionOn(gateway.acceptDataPolicy(version))) {
+            is AgroResult.Failure -> result
+            is AgroResult.Success -> {
+                val now = clock.nowEpochMillis()
+                store.update {
+                    it.copy(
+                        dataPolicyVersion = version,
+                        dataPolicyAcceptedAtEpochMillis = now,
+                        policyRevocationPending = false,
+                    )
+                }
+                AgroResult.unit
+            }
+        }
+    }
+
+    override suspend fun revokeDataPolicy(): AgroResult<Unit, DomainError> {
+        store.update { it.copy(dataPolicyVersion = null, dataPolicyAcceptedAtEpochMillis = null) }
+        val result = if (tokens.accessToken() == null) {
+            if (store.current().tier == UserTier.T0_ANONIMO) {
+                return AgroResult.unit
+            } else {
+                AgroResult.failure(DomainError.NotSignedIn)
+            }
+        } else {
+            expireSessionOn(gateway.revokeDataPolicy())
+        }
+        store.update { it.copy(policyRevocationPending = result is AgroResult.Failure) }
+        return result
+    }
+
+    override suspend fun deleteAccount(): AgroResult<Unit, DomainError> {
+        if (tokens.accessToken() == null) return AgroResult.failure(DomainError.NotSignedIn)
+        val result = expireSessionOn(gateway.deleteAccount())
+        // Sin confirmación del servidor no se toca nada: el productor puede reintentar
+        if (result is AgroResult.Failure) return result
+
+        tokens.clear()
+        captureDao.skipUnsent()
+        reviewDao.deleteAll()
+        cursors.delete(SyncCursorEntity.RESOURCE_RESOLUTIONS)
+        settings.update { it.copy(trainingConsent = false, locationShareConsentAtEpochMillis = null) }
+        store.update { Account.anonymous(it.deviceId) }
+        return AgroResult.unit
+    }
+
+    override suspend fun retryPendingRevocations() {
+        if (tokens.accessToken() == null) return
+        val current = store.current()
+        if (current.trainingRevocationPending && !current.trainingConsent) {
+            if (expireSessionOn(gateway.setTrainingConsent(false)) is AgroResult.Success) {
+                store.update { it.copy(trainingRevocationPending = false) }
+            }
+        }
+        if (current.policyRevocationPending && current.dataPolicyVersion == null) {
+            if (expireSessionOn(gateway.revokeDataPolicy()) is AgroResult.Success) {
+                store.update { it.copy(policyRevocationPending = false) }
+            }
+        }
     }
 
     override suspend fun markSessionExpired() {
@@ -161,8 +268,20 @@ class AccountRepositoryImpl @Inject constructor(
         }
     }
 
-    override suspend fun updateFarmDetails(variety: CoffeeVariety, age: PlantingAge) {
-        store.update { it.copy(coffeeVariety = variety, plantingAge = age) }
+    override suspend fun updateFarmDetails(variety: CoffeeVariety?, age: PlantingAge?) {
+        store.update {
+            it.copy(coffeeVariety = variety ?: it.coffeeVariety, plantingAge = age ?: it.plantingAge)
+        }
+    }
+
+    private fun samePhone(a: String, b: String): Boolean =
+        a.filter(Char::isDigit).takeLast(PHONE_DIGITS) == b.filter(Char::isDigit).takeLast(PHONE_DIGITS)
+
+    private companion object {
+        /** Un celular colombiano tiene diez dígitos; se ignora el indicativo de país. */
+        const val PHONE_DIGITS = 10
+        const val OTHER_ACCOUNT_MESSAGE =
+            "Se creó con otra cuenta. No se enviará con la cuenta que inició sesión ahora."
     }
 
     /** Un 401 en cualquier llamada autenticada vence la sesión. */
@@ -187,7 +306,9 @@ class AccountRepositoryImpl @Inject constructor(
                     farmName = profile.farmName,
                     vereda = profile.vereda,
                     municipality = profile.municipality,
-                    trainingConsent = profile.trainingConsent,
+                    // Con una revocación aún sin confirmar, el `true` del servidor
+                    // está desfasado: no puede volver a otorgar el consentimiento.
+                    trainingConsent = profile.trainingConsent && !account.trainingRevocationPending,
                     validatedAtEpochMillis = account.validatedAtEpochMillis ?: now,
                 )
             }
@@ -218,7 +339,7 @@ class LocationProviderImpl @Inject constructor(
     override suspend fun currentLocation(): GeoPoint? = withContext(io) {
         if (!hasPermission()) return@withContext null
 
-        val manager = context.getSystemService(LocationManager::class.java)
+        val manager = ContextCompat.getSystemService(context, LocationManager::class.java)
             ?: return@withContext null
 
         val freshnessWindow = AgroConstants.Location.FRESHNESS.inWholeMilliseconds
@@ -227,14 +348,154 @@ class LocationProviderImpl @Inject constructor(
         // Se recorren todos los proveedores y se toma el fix más reciente que
         // siga dentro de la ventana de frescura. Una coordenada de hace media
         // hora es de otro lote.
-        manager.providers(enabledOnly = true)
+        val cached = manager.providers(enabledOnly = true)
             .mapNotNull { provider ->
-                runCatching { manager.getLastKnownLocation(provider) }.getOrNull()
+                try {
+                    manager.getLastKnownLocation(provider)
+                } catch (_: SecurityException) {
+                    null // El permiso se retiró después de comprobarlo.
+                } catch (_: IllegalArgumentException) {
+                    null // El proveedor dejó de existir.
+                }
             }
             .filter { now - it.time <= freshnessWindow }
             .maxByOrNull { it.time }
-            ?.let { GeoPoint(it.latitude, it.longitude, it.accuracy) }
+        if (cached != null) return@withContext cached.toGeoPoint()
+
+        // Sin fix reciente en el sistema (nadie más lo pidió) no se queda sin
+        // ubicación: se pide uno nuevo, con espera corta para no frenar la captura.
+        requestQuickFix(manager, QUICK_FIX_TIMEOUT)?.toGeoPoint()
     }
+
+    private suspend fun requestQuickFix(manager: LocationManager, timeout: Duration): Location? {
+        val providers = manager.providers(enabledOnly = true)
+            .filter { it == LocationManager.GPS_PROVIDER || it == LocationManager.NETWORK_PROVIDER }
+        if (providers.isEmpty()) return null
+
+        val best = AtomicReference<Location?>(null)
+        var onGoodFix: (() -> Unit)? = null
+        val listener = object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                val current = best.get()
+                if (current == null || location.accuracyOrWorst() < current.accuracyOrWorst()) {
+                    best.set(location)
+                }
+                if (location.accuracyOrWorst() <= AgroConstants.Location.TARGET_ACCURACY_METERS) {
+                    onGoodFix?.invoke()
+                }
+            }
+
+            @Deprecated("Sin uso desde API 29")
+            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
+            override fun onProviderEnabled(provider: String) = Unit
+            override fun onProviderDisabled(provider: String) = Unit
+        }
+
+        try {
+            withTimeoutOrNull(timeout) {
+                suspendCancellableCoroutine<Unit> { continuation ->
+                    onGoodFix = { if (continuation.isActive) continuation.resume(Unit) }
+                    try {
+                        providers.forEach { provider ->
+                            manager.requestLocationUpdates(provider, 0L, 0f, listener, Looper.getMainLooper())
+                        }
+                    } catch (error: SecurityException) {
+                        continuation.resume(Unit)
+                    }
+                }
+            }
+        } finally {
+            runCatching { manager.removeUpdates(listener) }
+        }
+        return best.get()?.takeIf {
+            it.accuracyOrWorst() <= AgroConstants.Location.MAX_ACCEPTABLE_ACCURACY_METERS
+        }
+    }
+
+    /**
+     * Pide GPS con la máxima precisión y espera hasta [timeout]. Termina en cuanto
+     * llega un fix dentro de la precisión objetivo; si vence la espera, usa el
+     * mejor fix recibido solo si es aceptable. No usa `getLastKnownLocation`: una
+     * solicitud necesita dónde está el productor AHORA.
+     */
+    override suspend fun acquireExactFix(timeout: Duration): FixResult {
+        if (!hasFinePermission()) return FixResult.PermissionDenied
+        val manager = ContextCompat.getSystemService(context, LocationManager::class.java)
+        if (manager == null || !runCatching { manager.isProviderEnabled(LocationManager.GPS_PROVIDER) }
+                .getOrDefault(false)
+        ) {
+            return FixResult.GpsDisabled
+        }
+
+        val best = AtomicReference<Location?>(null)
+        val listener = object : LocationListener {
+            var onGoodFix: ((Location) -> Unit)? = null
+
+            override fun onLocationChanged(location: Location) {
+                val current = best.get()
+                if (current == null || location.accuracyOrWorst() < current.accuracyOrWorst()) {
+                    best.set(location)
+                }
+                if (location.accuracyOrWorst() <= AgroConstants.Location.TARGET_ACCURACY_METERS) {
+                    onGoodFix?.invoke(location)
+                }
+            }
+
+            // Obligatorios por debajo de API 30; sin ellos, AbstractMethodError.
+            @Deprecated("Sin uso desde API 29")
+            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
+            override fun onProviderEnabled(provider: String) = Unit
+            override fun onProviderDisabled(provider: String) = Unit
+        }
+
+        try {
+            withTimeoutOrNull(timeout) {
+                suspendCancellableCoroutine<Unit> { continuation ->
+                    listener.onGoodFix = { if (continuation.isActive) continuation.resume(Unit) }
+                    try {
+                        manager.requestLocationUpdates(
+                            LocationManager.GPS_PROVIDER, 0L, 0f, listener, Looper.getMainLooper(),
+                        )
+                    } catch (error: SecurityException) {
+                        // El permiso se retiró entre la comprobación y la petición.
+                        continuation.resume(Unit)
+                    }
+                }
+            }
+        } finally {
+            runCatching { manager.removeUpdates(listener) }
+        }
+
+        val fix = best.get()
+            ?.takeIf { it.accuracyOrWorst() <= AgroConstants.Location.MAX_ACCEPTABLE_ACCURACY_METERS }
+            ?: return if (hasFinePermission()) FixResult.TimedOut else FixResult.PermissionDenied
+        return FixResult.Fix(fix.toGeoPoint())
+    }
+
+    private companion object {
+        val QUICK_FIX_TIMEOUT: Duration = 4.seconds
+    }
+
+    private fun Location.accuracyOrWorst(): Float = if (hasAccuracy()) accuracy else Float.MAX_VALUE
+
+    /** Altitud solo si el fix la trae; `isMock` desde API 31, antes `isFromMockProvider`. */
+    private fun Location.toGeoPoint() = GeoPoint(
+        latitude = latitude,
+        longitude = longitude,
+        accuracyMeters = if (hasAccuracy()) accuracy else null,
+        altitudeMeters = if (hasAltitude()) altitude else null,
+        isMock = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            isMock
+        } else {
+            @Suppress("DEPRECATION")
+            isFromMockProvider
+        },
+        isExact = true,
+    )
+
+    private fun hasFinePermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
 
     private fun hasPermission(): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
